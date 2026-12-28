@@ -615,4 +615,270 @@ studyRender=function(t){oqRenderBase(t);if(t!=='Questões')return;const head=mai
   }
 })();
 
+
+// Integração GoodNotes, registro rápido e revisões adaptativas
+/* Portal FUVEST 2028 — módulo GoodNotes: carregar depois do script existente.
+   Usa a base local e o backup geral do portal. Não altera o caderno existente. */
+(() => {
+  'use strict';
+  if (typeof render !== 'function' || typeof portalRenderNav !== 'function' ||
+      typeof db === 'undefined' || typeof save !== 'function') return;
+  if (window.__fuvestGoodNotesReady) return;
+  window.__fuvestGoodNotesReady = true;
+  const TAB = 'GoodNotes · Revisões';
+  const STAGES = [1, 7, 30];
+  const RATINGS = {
+    green: {label:'Dominei o conteúdo', color:'#28704c', cls:'gn-green', days:0},
+    yellow:{label:'Tenho dificuldade', color:'#946014', cls:'gn-yellow', days:3},
+    red:   {label:'Preciso reestudar', color:'#a33836', cls:'gn-red', days:1}
+  };
+  const SUBJECTS = ['Português','Literatura','Inglês','Arte','Educação Física','História','Geografia','Filosofia','Sociologia','Matemática','Física','Química','Biologia','Outra'];
+  const TYPES = ['Falta de conteúdo','Interpretação','Comando','Aplicação / cálculo','Desatenção','Tempo','Outro'];
+  const clean = x => String(x ?? '').trim();
+  const E = x => String(x ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const today = () => typeof localDay === 'function' ? localDay() : new Date().toLocaleDateString('sv-SE');
+  const shift = (d,n) => { const v=new Date(d+'T12:00:00'); v.setDate(v.getDate()+n); return [v.getFullYear(),String(v.getMonth()+1).padStart(2,'0'),String(v.getDate()).padStart(2,'0')].join('-'); };
+  const valid = d => /^\d{4}-\d{2}-\d{2}$/.test(d||'') && !isNaN(new Date(d+'T12:00:00')) && shift(d,0)===d;
+  const fmt = d => valid(d)?d.split('-').reverse().join('/'):'—';
+  const UID = () => typeof studyId==='function'?studyId():crypto.randomUUID();
+  const arr = () => { if(!Array.isArray(db.goodnotesErrors)) db.goodnotesErrors=[]; return db.goodnotesErrors; };
+  const settings = () => { if(!db.goodnotesSettings || typeof db.goodnotesSettings!=='object') db.goodnotesSettings={}; return db.goodnotesSettings; };
+  const status = r => r.archived?'Arquivada':r.stage==='done'?'Dominei o conteúdo':r.lastResult?RATINGS[r.lastResult]?.label||'A revisar':'A revisar';
+  const currentStage = r => STAGES.includes(r.stage)?r.stage:1;
+  const active = r => !r.archived && r.stage!=='done';
+  const safeLink = raw => {try { const u=new URL(raw);return ['https:','http:'].includes(u.protocol)?u.href:'' }catch{return ''}};
+  const key = s => clean(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/\s+/g,' ');
+  const signature = r => [r.subject,r.topic,r.source,r.number,r.notebook,r.page].map(key).join('|');
+  const nextState = (r,rating,date) => {
+    if(!active(r) || !RATINGS[rating] || !valid(date)) throw Error('Revisão inválida.');
+    const stage=currentStage(r), history=[...(Array.isArray(r.history)?r.history:[]),{id:UID(),stage,date,rating,scheduled:r.due}];
+    if(rating==='green'){
+      const next=STAGES[STAGES.indexOf(stage)+1];
+      if(!next) return {...r,history,stage:'done',due:'',lastResult:rating};
+      const target=shift(r.date,next), min=shift(date,1);
+      return {...r,history,stage:next,due:[target,min].sort().at(-1),lastResult:rating};
+    }
+    return {...r,history,stage,due:shift(date,RATINGS[rating].days),lastResult:rating};
+  };
+  const options = (values,v,empty='') => (empty?'<option value="">'+E(empty)+'</option>':'')+values.map(x=>{const [a,b]=Array.isArray(x)?x:[x,x];return '<option value="'+E(a)+'" '+(a===v?'selected':'')+'>'+E(b)+'</option>'}).join('');
+  const oldNav=portalRenderNav, oldRender=render;
+  const oldDayItems=dayItems, oldHomeRender=homeRender;
+  const gnTaskTitle=(r,n)=>'FUVEST · GoodNotes D+'+n+' · '+r.subject+' — '+r.topic+' · Q'+r.number;
+  const openGnQueue=()=>{mode='queue';filter={search:'',subject:'',status:'all'};go(TAB)};
+  dayItems=function(d){
+    const records=arr().filter(r=>r&&typeof r==='object');
+    const linkedTitles=new Set(records.flatMap(r=>STAGES.map(n=>gnTaskTitle(r,n))));
+    const base=oldDayItems(d).filter(x=>!(x.time==='Tarefa'&&linkedTitles.has(x.title)));
+    // GoodNotes dates are authoritative locally; do not repeat the mirrored Google Task.
+    records.filter(r=>active(r)&&r.due===d).forEach(r=>base.push({
+      title:'GoodNotes D+'+currentStage(r)+' · '+r.topic+' · Q'+r.number,
+      source:'GoodNotes · '+r.subject,time:'Revisão',sort:-1,
+      description:r.notebook+(r.page?' · '+r.page:'')
+    }));
+    return base.sort((a,b)=>a.sort-b.sort);
+  };
+  homeRender=function(){
+    oldHomeRender();
+    const due=arr().filter(r=>r&&active(r)&&r.due<=today()).length;
+    const grid=main.querySelector('.home-metrics');
+    if(grid){const b=document.createElement('button');b.className='home-metric';b.style.textAlign='left';b.style.whiteSpace='normal';b.innerHTML='<strong>'+due+'</strong><span>Revisões GoodNotes devidas</span>';b.onclick=openGnQueue;grid.append(b);}
+    main.querySelectorAll('.agenda-detail .agenda-item').forEach(el=>{
+      if(el.querySelector('small')?.textContent.startsWith('GoodNotes · ')){
+        const b=document.createElement('button');b.textContent='Abrir revisão GoodNotes';b.onclick=openGnQueue;el.append(b);
+      }
+    });
+  };
+  let filter={search:'',subject:'',status:'all'}, mode='queue', msg='', taskToken='', taskExpires=0, taskLists=[], taskBusy=false, taskAgain=false, taskMsg='', taskTimer=null;
+  function commit(change) {
+    const prev=JSON.stringify(arr());
+    try { change(); save(); return true; }
+    catch(err){db.goodnotesErrors=JSON.parse(prev);msg='Não foi possível salvar no navegador: '+err.message;return false;}
+  }
+  function notify(s){msg=s;}
+  function persistChange(change,success){
+    if(!commit(change)){draw();return false}
+    notify(success);draw();
+    if(settings().auto && validToken() && settings().taskListId) requestSync();
+    return true;
+  }
+  const style=document.createElement('style');
+  style.textContent=`
+  .gn-head h2{margin-bottom:5px}.gn-head{display:flex;justify-content:space-between;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:18px}.gn-head p{margin:0;color:var(--muted)}
+  .gn-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:16px}.gn-metric{padding:15px;background:white;border:1px solid var(--line);border-radius:14px;min-width:0}
+  .gn-metric strong{display:block;font-size:26px;color:var(--accent)}.gn-metric span{font-size:12px;color:var(--muted)}
+  .gn-toolbar,.gn-subtabs,.gn-actions{display:flex;flex-wrap:wrap;gap:7px;align-items:center}.gn-subtabs{margin:12px 0}.gn-subtabs button{white-space:normal}
+  .gn-filter{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}.gn-filter label{margin:0}.gn-filter input,.gn-filter select,.gn-form input:not([type=checkbox]),.gn-form select,.gn-form textarea{display:block;width:100%;margin-top:5px}
+  .gn-empty{background:var(--paper);padding:18px;border-radius:12px;color:var(--muted)}
+  .gn-card{border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0;background:white;overflow-wrap:anywhere}
+  .gn-cardhead{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}.gn-card h3{margin:7px 0 4px}.gn-card p{margin:5px 0}.gn-ref{background:#f5f7f4;padding:10px 12px;border-radius:10px;margin:12px 0;line-height:1.5}
+  .gn-status{display:inline-block;border-radius:12px;padding:4px 9px;font-size:12px;font-weight:700}.gn-green{color:#205b3e!important;background:#dff2e5!important;border-color:#9ac5a9!important}.gn-yellow{color:#80530f!important;background:#fff1cc!important;border-color:#dcc084!important}.gn-red{color:#923331!important;background:#fce3e0!important;border-color:#dea29d!important}.gn-neutral{color:#52645e;background:#edf1ee}
+  .gn-rating{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}.gn-rating button{white-space:normal;text-align:left;padding:12px;font-size:13px;line-height:1.4}
+  .gn-rating button small{display:block;font-size:11px;font-weight:500;margin-top:4px}.gn-cycle{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}
+  .gn-step{background:#f4f6f3;border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12px}.gn-step strong{display:block;margin-bottom:3px}.gn-step.active{border:2px solid var(--accent);background:#edf3ed}.gn-step.done{background:#e4f4e8;border-color:#a6cab2;color:#205b3e}
+  .gn-history{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}.gn-history summary{cursor:pointer;font-weight:650}.gn-history-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;border-bottom:1px solid var(--line);padding:9px 0}
+  .gn-message{background:var(--accent-pale);border-radius:10px;padding:10px 12px;margin:10px 0}.gn-form fieldset{border:1px solid var(--line);padding:14px;margin:14px 0}.gn-form legend{font-weight:700;color:var(--accent-dark)}.gn-form small{display:block;margin-top:5px}.gn-form [hidden]{display:none!important}
+  .gn-sync{border:1px solid var(--line);padding:14px;border-radius:12px;margin-top:12px;background:#fafbf9}.gn-sync label{display:block}.gn-sync select{width:100%;margin-top:5px}.gn-sync [hidden]{display:none!important}
+  .gn-rank{display:grid;grid-template-columns:1fr 80px;gap:8px;padding:11px 0;border-bottom:1px solid var(--line)}.gn-rank progress{width:100%;grid-column:1/-1}
+  @media(max-width:800px){.gn-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.gn-filter{grid-template-columns:1fr 1fr}.gn-filter label:first-child{grid-column:1/-1}}
+  @media(max-width:560px){.gn-filter{grid-template-columns:1fr}.gn-rating{grid-template-columns:1fr}.gn-metric strong{font-size:22px}.gn-card{padding:12px}.gn-cycle{gap:4px}.gn-step{padding:7px}.gn-toolbar button{white-space:normal}}
+  `;
+  document.head.append(style);
+  portalRenderNav=function(){
+    oldNav();
+    const near=[...nav.querySelectorAll('button')].find(b=>b.textContent.trim()==='Caderno de erros · Objetivas')||[...nav.querySelectorAll('button')].find(b=>b.textContent.trim()==='Questões');
+    if(!near)return;
+    const b=document.createElement('button');b.className='nav-item '+(current===TAB?'active':'');b.textContent=TAB;b.onclick=()=>{mode='queue';go(TAB)};near.after(b);
+  };
+  render=function(){
+    if(current===TAB){portalRenderNav();draw();return;}
+    oldRender();
+    if(current==='Caderno de erros · Objetivas'||current==='Questões'||current==='Revisões'){
+      const tools=main.querySelector('.study-head .study-actions');
+      if(tools){const b=document.createElement('button');b.textContent=current==='Revisões'?'Revisões GoodNotes':'Registro rápido · GoodNotes';b.onclick=openGnQueue;tools.prepend(b);}
+    }
+  };
+  function draw(){
+    const all=arr().filter(r=>r&&typeof r==='object'), list=all.filter(r=>!r.archived), pending=list.filter(active);
+    main.innerHTML='<div class="gn-head"><div><h2>GoodNotes · Caderno de erros</h2><p>Faça a correção no GoodNotes. Controle aqui seus erros, revisões e evolução.</p></div><div class="gn-toolbar"><button id="gnNotebook">Caderno completo</button><button class="primary" id="gnNew">+ Registro rápido</button></div></div>'+
+      (msg?'<p class="gn-message" role="status">'+E(msg)+'</p>':'')+
+      '<div class="gn-metrics">'+[[list.length,'Fichas ativas'],[pending.filter(r=>r.due<=today()).length,'Revisões devidas'],[pending.filter(r=>r.lastResult==='red'||r.lastResult==='yellow').length,'Precisam de atenção'],[list.filter(r=>r.stage==='done').length,'Conteúdos dominados']].map(([n,t])=>'<div class="gn-metric"><strong>'+n+'</strong><span>'+t+'</span></div>').join('')+'</div>'+
+      '<div class="gn-subtabs" aria-label="Visualizações">'+[['queue','Fila de revisões'],['all','Histórico de fichas'],['diagnosis','Diagnóstico']].map(([k,l])=>'<button data-gn-mode="'+k+'" class="'+(mode===k?'active':'')+'">'+l+'</button>').join('')+'</div><div id="gnContent"></div>'+
+      '<section><details><summary style="cursor:pointer;font-weight:650">Enviar revisões ao Google Agenda (Google Tasks)</summary><p class="muted">As revisões serão tarefas marcáveis como concluídas, não eventos. Selecione uma lista do Google Tasks para criar e atualizar as próximas datas. A agenda só muda depois da autorização e sincronização. Classifique o desempenho no portal; marcar uma tarefa no Google não equivale a uma avaliação.</p><div id="gnSync" class="gn-sync"></div></details></section>';
+    msg='';
+    main.querySelector('#gnNotebook').onclick=()=>go('Caderno de erros · Objetivas');
+    main.querySelector('#gnNew').onclick=()=>editForm();
+    main.querySelectorAll('[data-gn-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.gnMode;filter.status='all';draw()});
+    if(mode==='diagnosis')diagnosis();else{
+      const area=main.querySelector('#gnContent');
+      area.innerHTML='<section><div class="gn-cardhead"><h3>'+(mode==='queue'?'Próximas revisões':'Todas as fichas')+'</h3><button id="gnReset">Limpar filtros</button></div><div class="gn-filter"><label>Buscar<input data-gn-filter="search" value="'+E(filter.search)+'" placeholder="Assunto, questão, caderno…"></label><label>Disciplina<select data-gn-filter="subject">'+options(SUBJECTS,filter.subject,'Todas')+'</select></label><label>Situação<select data-gn-filter="status">'+options(mode==='queue'?[['all','Todas pendentes'],['due','Vencidas / hoje'],['future','Futuras'],['red','Preciso reestudar'],['yellow','Tenho dificuldade'],['green','Dominei na última tentativa']]:[['all','Todas ativas'],['pending','Em revisão'],['done','Dominadas'],['archived','Arquivadas']],filter.status)+'</select></label></div><div id="gnRows"></div></section>';
+      area.querySelector('#gnReset').onclick=()=>{filter={search:'',subject:'',status:'all'};draw()};
+      area.querySelectorAll('[data-gn-filter]').forEach(el=>el.addEventListener(el.tagName==='INPUT'?'input':'change',()=>{filter[el.dataset.gnFilter]=el.value;showRows()}));showRows();
+    }
+    renderSync();
+    if(typeof googleLoadScript==='function' && typeof getClientId==='function' && getClientId()) googleLoadScript().catch(()=>{});
+  }
+  function editForm(id){
+    const old=arr().find(r=>r.id===id), r=old||{id:UID(),date:today(),subject:'Matemática',topic:'',source:'',number:'',type:'Falta de conteúdo',notebook:'',page:'',link:'',notes:'',history:[],stage:1,due:''};
+    main.innerHTML='<section class="gn-form"><div class="gn-head"><div><h2>'+(old?'Editar registro GoodNotes':'Registro rápido · GoodNotes')+'</h2><p>Não transcreva a resolução. Informe apenas onde encontrá-la e o que revisar.</p></div><button id="gnBack">Voltar</button></div><form id="gnForm"><fieldset><legend>Identificação do erro</legend><div class="study-form-grid"><label>Data da correção<input type="date" name="date" required value="'+E(r.date)+'" '+(old&&r.history?.length?'readonly':'')+'></label><label>Disciplina<select name="subject">'+options(SUBJECTS,r.subject)+'</select></label><label>Assunto<input name="topic" required value="'+E(r.topic)+'" placeholder="Ex.: divisibilidade"></label><label>Tipo de erro<select name="type">'+options(TYPES,r.type)+'</select></label><label>Prova / lista<input name="source" value="'+E(r.source)+'" placeholder="Ex.: FUVEST 2027 V1"></label><label>Número da questão<input name="number" required value="'+E(r.number)+'" placeholder="Ex.: 28"></label></div></fieldset><fieldset><legend>Localização no GoodNotes</legend><div class="study-form-grid"><label>Caderno<input name="notebook" required value="'+E(r.notebook)+'" placeholder="Ex.: Erros de matemática"></label><label>Página ou seção<input name="page" value="'+E(r.page)+'" placeholder="Ex.: pág. 12"></label><label class="full">Link do documento (opcional)<input type="url" name="link" value="'+E(r.link)+'" placeholder="https://..."></label><label class="full">Lembrete curto (opcional)<textarea name="notes" rows="2" placeholder="O que preciso lembrar, sem copiar a resolução?">'+E(r.notes)+'</textarea></label></div></fieldset>'+(old?'':'<div class="gn-message">As datas D+1, D+7 e D+30 serão calculadas automaticamente a partir da data da correção.</div>')+'<div class="gn-actions"><button class="primary" type="submit">Salvar registro</button><button type="button" id="gnCancel">Cancelar</button></div><p id="gnFormMsg" class="muted" role="status"></p></form></section>';
+    main.querySelector('#gnBack').onclick=main.querySelector('#gnCancel').onclick=draw;
+    main.querySelector('#gnForm').onsubmit=e=>{
+      e.preventDefault();const v=Object.fromEntries(new FormData(e.target));Object.keys(v).forEach(k=>v[k]=clean(v[k]));
+      const m=main.querySelector('#gnFormMsg');
+      if(!valid(v.date)||v.date>today()||!v.topic||!v.number||!v.notebook||(!v.page&&!v.link)){m.textContent='Informe data da correção (até hoje), assunto, número, caderno e página ou link.';return}
+      if(v.link&&!safeLink(v.link)){m.textContent='Use um link https:// ou http:// válido.';return}
+      const next={...r,...v};
+      if(!old)next.due=shift(next.date,1);
+      else if(!r.history?.length&&r.date!==next.date)next.due=shift(next.date,1);
+      if(arr().some(x=>x.id!==next.id&&!x.archived&&signature(x)===signature(next))){m.textContent='Esta ficha já foi cadastrada. Edite o registro existente.';return}
+      persistChange(()=>{const i=arr().findIndex(x=>x.id===next.id);if(i<0)arr().push(next);else arr()[i]=next},old?'Registro atualizado.':'Registro salvo. D+1: '+fmt(next.due)+'.');
+    };
+  }
+  function showRows(){
+    const holder=main.querySelector('#gnRows');if(!holder)return;
+    const s=key(filter.search);
+    const rs=arr().filter(r=>r&&(!filter.subject||r.subject===filter.subject)&&(!s||key([r.subject,r.topic,r.source,r.number,r.type,r.notebook,r.page,r.notes].join(' ')).includes(s))).filter(r=>{
+      if(mode==='queue')return active(r)&&(filter.status==='all'||(filter.status==='due'?r.due<=today():filter.status==='future'?r.due>today():r.lastResult===filter.status));
+      if(filter.status==='archived')return r.archived;
+      return !r.archived&&(filter.status==='all'||(filter.status==='pending'?active(r):r.stage==='done'));
+    }).sort((a,b)=>mode==='queue'?String(a.due).localeCompare(String(b.due)):String(b.date).localeCompare(String(a.date)));
+    holder.replaceChildren();
+    const count=document.createElement('p');count.className='muted';count.textContent=rs.length+' ficha(s)';holder.append(count);
+    if(!rs.length){const empty=document.createElement('div');empty.className='gn-empty';empty.textContent=arr().length?'Nenhuma ficha corresponde a esta seleção.':'Registre sua primeira correção do GoodNotes para acompanhar as revisões.';holder.append(empty);return}
+    rs.forEach(r=>holder.append(card(r)));
+  }
+  function card(r){
+    const c=document.createElement('article');c.className='gn-card';
+    const rating=r.lastResult&&RATINGS[r.lastResult], phase=currentStage(r), history=Array.isArray(r.history)?r.history:[];
+    const ref=safeLink(r.link), due=active(r)?(r.due<today()?'Vencida · ':r.due===today()?'Hoje · ':'Próxima · ')+fmt(r.due):r.archived?'Arquivada':'Ciclo concluído';
+    c.innerHTML='<div class="gn-cardhead"><div><span class="gn-status '+(r.archived?'gn-neutral':r.stage==='done'?'gn-green':rating?.cls||'gn-neutral')+'">'+E(status(r))+'</span><h3>'+E(r.subject)+' · '+E(r.topic)+'</h3><p class="muted">Questão '+E(r.number)+(r.source?' · '+E(r.source):'')+' · '+E(r.type)+'</p></div><div class="gn-actions"><button data-action="edit">Editar</button><button data-action="'+(r.archived?'restore':'archive')+'">'+(r.archived?'Restaurar':'Arquivar')+'</button></div></div><div class="gn-ref"><strong>GoodNotes</strong><br>'+E(r.notebook)+(r.page?' · '+E(r.page):'')+(ref?' · <a target="_blank" rel="noopener noreferrer" href="'+E(ref)+'">Abrir documento ↗</a>':'')+(r.notes?'<p>'+E(r.notes)+'</p>':'')+'</div><div class="gn-cycle">'+STAGES.map(n=>{const done=history.some(x=>x.stage===n&&x.rating==='green'),now=active(r)&&phase===n;return '<div class="gn-step '+(done?'done':now?'active':'')+'"><strong>D+'+n+(done?' ✓':'')+'</strong><span>'+ (done?'Concluída':now?fmt(r.due):fmt(shift(r.date,n)))+'</span></div>'}).join('')+'</div><p><strong>'+E(due)+'</strong></p>'+
+      (active(r)?'<p class="muted">'+({1:'Recupere mentalmente o conceito e o raciocínio, sem abrir a correção.',7:'Refaça a questão integralmente sem consulta.',30:'Resolva uma questão inédita que teste o mesmo conteúdo.'}[phase])+'</p><label>Observação da tentativa (opcional)<textarea data-gn-review-note rows="2" placeholder="O que consegui recuperar?"></textarea></label><div class="gn-rating">'+Object.entries(RATINGS).map(([k,v])=>'<button class="'+v.cls+'" data-gn-rating="'+k+'">'+v.label+'<small>'+({green:'Avançar no ciclo',yellow:'Repetir em 3 dias',red:'Reestudar e revisar amanhã'}[k])+'</small></button>').join('')+'</div>':'')+
+      '<details class="gn-history"><summary>Histórico de tentativas ('+history.length+')</summary>'+(history.length?history.slice().reverse().map(h=>'<div class="gn-history-row"><strong>D+'+E(h.stage)+'</strong><span>'+fmt(h.date)+'</span><span class="gn-status '+(RATINGS[h.rating]?.cls||'gn-neutral')+'">'+E(RATINGS[h.rating]?.label||h.rating)+'</span>'+(h.note?'<span>'+E(h.note)+'</span>':'')+'</div>').join(''):'<p class="muted">Ainda sem tentativas.</p>')+'</details>';
+    c.querySelector('[data-action="edit"]').onclick=()=>editForm(r.id);
+    c.querySelector('[data-action="archive"],[data-action="restore"]').onclick=()=>persistChange(()=>{r.archived=!r.archived},r.archived?'Ficha restaurada.':'Ficha arquivada. Você pode restaurá-la no histórico.');
+    c.querySelectorAll('[data-gn-rating]').forEach(b=>b.onclick=()=>{
+      const k=b.dataset.gnRating, next=nextState(r,k,today());
+      next.history.at(-1).note=clean(c.querySelector('[data-gn-review-note]').value);
+      persistChange(()=>{Object.assign(r,next)},next.stage==='done'?'Conteúdo dominado! Ciclo concluído.':'Tentativa registrada. Próxima revisão: '+fmt(next.due)+'.');
+    });
+    return c;
+  }
+  function diagnosis(){
+    const records=arr().filter(r=>!r.archived), counts={};
+    records.forEach(r=>{const k=r.subject+' · '+r.topic;counts[k]??={total:0,attention:0,reattempts:0};counts[k].total++;if(active(r)&&['yellow','red'].includes(r.lastResult))counts[k].attention++;counts[k].reattempts+=(r.history||[]).filter(h=>h.rating!=='green').length});
+    const rank=Object.entries(counts).sort((a,b)=>b[1].attention-a[1].attention||b[1].reattempts-a[1].reattempts||b[1].total-a[1].total);
+    main.querySelector('#gnContent').innerHTML='<section><h3>Conteúdos com maior reincidência</h3><p class="muted">Priorize os conteúdos com dificuldades persistentes e tentativas repetidas. Os indicadores consideram apenas as fichas GoodNotes.</p>'+(rank.length?rank.map(([k,v])=>'<div class="gn-rank"><div><strong>'+E(k)+'</strong><p class="muted">'+v.total+' erro(s) registrado(s) · '+v.reattempts+' tentativa(s) com dificuldade</p></div><strong>'+v.attention+' pend.</strong><progress max="'+Math.max(1,v.total)+'" value="'+v.attention+'"></progress></div>').join(''):'<p class="gn-empty">Cadastre questões para identificar padrões.</p>')+'</section>';
+  }
+  // Google Tasks — autorização separada; token somente em memória.
+  const SCOPE='https://www.googleapis.com/auth/tasks', API='https://tasks.googleapis.com/tasks/v1';
+  const validToken=()=>!!taskToken&&Date.now()+15000<taskExpires;
+  async function request(path,method='GET',body){
+    if(!validToken()) throw Error('Autorização expirada. Reconecte sua conta.');
+    const response=await fetch(API+path,{method,headers:{Authorization:'Bearer '+taskToken,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+    if(!response.ok){if(response.status===401||response.status===403){taskToken='';taskExpires=0;}throw Error('Google Tasks retornou HTTP '+response.status+'. Confira a autorização e a ativação da API.')}
+    if(response.status===204)return null;return response.json();
+  }
+  async function pages(path,params={}){
+    let out=[], token='';
+    do {const q=new URLSearchParams({...params,...(token?{pageToken:token}:{})});const res=await request(path+'?'+q);out.push(...(res.items||[]));token=res.nextPageToken||'';}while(token);
+    return out;
+  }
+  function renderSync(){
+    const box=main.querySelector('#gnSync');if(!box)return;
+    const connected=validToken()&&taskLists.length>0,s=settings();
+    box.innerHTML='<p role="status" id="gnTaskStatus">'+E(taskMsg||(connected?'Conta autorizada. Selecione a lista de tarefas.':'Conecte o Google Tasks para enviar as revisões ao seu Google Agenda.'))+'</p><div class="gn-actions"><button id="gnConnect">'+(validToken()?'Reconectar / escolher conta':'Autorizar Google Tasks')+'</button>'+(connected?'<button id="gnDisconnect">Desconectar</button>':'')+'</div>'+
+      (connected?'<label>Lista de destino<select id="gnTaskList">'+options(taskLists.map(x=>[x.id,x.title]),s.taskListId,'Escolha uma lista')+'</select></label><label><input type="checkbox" id="gnAutoSync" '+(s.auto?'checked':'')+'> Sincronizar automaticamente após salvar ou avaliar, enquanto autorizado</label><button class="primary" id="gnSend" '+(taskBusy?'disabled':'')+'>'+(taskBusy?'Sincronizando…':'Sincronizar revisões')+'</button>':'')+
+      '<p class="muted">O Google Tasks trabalha com data, sem horário de notificação definido por esta integração. Autorize somente a conta que deseja utilizar. A autorização é temporária.</p>';
+    box.querySelector('#gnConnect').onclick=connectTasks;
+    const disc=box.querySelector('#gnDisconnect');if(disc)disc.onclick=()=>{taskToken='';taskExpires=0;taskLists=[];taskMsg='Desconectado. Tarefas já enviadas permanecem na agenda.';renderSync()};
+    const select=box.querySelector('#gnTaskList');if(select)select.onchange=()=>{const id=select.value;if(s.taskListId&&s.taskListId!==id) {select.value=s.taskListId;taskMsg='Para evitar duplicatas, mantenha a lista já escolhida. As tarefas não serão movidas automaticamente.';renderSync();return}if(id){s.taskListId=id;save()}};
+    const auto=box.querySelector('#gnAutoSync');if(auto)auto.onchange=()=>{s.auto=auto.checked;save()};
+    const btn=box.querySelector('#gnSend');if(btn)btn.onclick=syncTasks;
+  }
+  function connectTasks(){
+    if(typeof getClientId!=='function'||!getClientId()){taskMsg='Configure seu Client ID na integração Google Agenda do portal antes de autorizar.';renderSync();return}
+    if(!window.google?.accounts?.oauth2){
+      if(typeof googleLoadScript==='function')googleLoadScript().then(()=>{taskMsg='Google carregado. Toque novamente em Autorizar.';renderSync()}).catch(()=>{taskMsg='Não foi possível carregar o Google.';renderSync()});
+      else{taskMsg='A biblioteca Google não está disponível.';renderSync()} return;
+    }
+    try {
+      window.google.accounts.oauth2.initTokenClient({client_id:getClientId(),scope:SCOPE,include_granted_scopes:true,
+        callback:async res=>{if(res.error||!res.access_token){taskMsg='Autorização não concluída.';renderSync();return}taskToken=res.access_token;taskExpires=Date.now()+Number(res.expires_in||3600)*1000;
+          try{taskLists=await pages('/users/@me/lists',{maxResults:'100'});taskMsg='Selecione a lista de tarefas de estudo e sincronize.';}catch(e){taskMsg=e.message;}renderSync()},
+        error_callback:()=>{taskMsg='Não foi possível concluir a autorização. Tente novamente.';renderSync()}
+      }).requestAccessToken({prompt:'select_account'});
+    }catch(e){taskMsg=e.message;renderSync()}
+  }
+  const marker=(r,n)=>'FUVEST_GOODNOTES:'+r.id+':D'+n;
+  const taskPath=(list,id='')=>'/lists/'+encodeURIComponent(list)+'/tasks'+(id?'/'+encodeURIComponent(id):'');
+  const taskNotes=(r,n)=>[marker(r,n),'Revisão do caderno de erros FUVEST — GoodNotes.', 'Questão '+r.number+' · '+r.source, 'Caderno: '+r.notebook+(r.page?' · '+r.page:''),({1:'Recupere o conceito sem consulta.',7:'Refaça a questão.',30:'Resolva uma questão inédita.'}[n])].join('\n');
+  function requestSync(){if(taskBusy){taskAgain=true;return}clearTimeout(taskTimer);taskTimer=setTimeout(syncTasks,400)}
+  async function syncTasks(){
+    if(taskBusy){taskAgain=true;return}
+    const dest=settings().taskListId;
+    if(!dest||!validToken()||!taskLists.some(x=>x.id===dest)){taskMsg='Escolha uma lista e autorize a conta antes de sincronizar.';renderSync();return}
+    taskBusy=true;taskMsg='Sincronizando…';renderSync();
+    try{
+      const existing=await pages(taskPath(dest),{maxResults:'100',showCompleted:'true',showHidden:'true',showDeleted:'false'});
+      const byMarker=new Map();for(const t of existing){const m=String(t.notes||'').split('\n')[0];if(!/^FUVEST_GOODNOTES:[\w-]+:D(1|7|30)$/.test(m))continue;if(byMarker.has(m))throw Error('Há tarefas duplicadas no Google Tasks. Corrija a duplicata antes de sincronizar.');byMarker.set(m,t)}
+      let count=0;
+      const records=arr().filter(r=>r&&typeof r.id==='string');
+      for(const r of records){
+        for(const stage of STAGES){
+          const m=marker(r,stage), old=byMarker.get(m), pending=active(r)&&currentStage(r)===stage;
+          if(!pending){if(old&&old.status!=='completed'){await request(taskPath(dest,old.id),'PATCH',{status:'completed'});count++}continue}
+          if(!valid(r.due))continue;
+          const fields={title:gnTaskTitle(r,stage),notes:taskNotes(r,stage),due:r.due+'T00:00:00.000Z',status:'needsAction'};
+          if(old){if(old.title!==fields.title||old.notes!==fields.notes||old.due?.slice(0,10)!==r.due||old.status!==fields.status){await request(taskPath(dest,old.id),'PATCH',fields);count++}}
+          else{await request(taskPath(dest),'POST',fields);count++}
+        }
+      }
+      taskMsg=count?count+' tarefa(s) criada(s) ou atualizada(s).':'O Google Tasks já está atualizado.';
+    }catch(e){taskMsg='Sincronização incompleta: '+e.message+' As fichas continuam salvas no portal.'}
+    finally{taskBusy=false;renderSync();if(taskAgain){taskAgain=false;requestSync()}}
+  }
+  // Recria apenas a navegação do portal (não registra nem envia dados sem ação).
+  portalRenderNav();
+  if(current===TAB || current==='Caderno de erros · Objetivas') render();
+})();
+
 render();googleStartup();dcCalRequestSync();</script></html>
